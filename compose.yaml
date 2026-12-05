@@ -1,0 +1,127 @@
+name: dive-center-manager
+
+services:
+  sql:
+    image: mcr.microsoft.com/mssql/server:2025-latest
+    hostname: ${SQL_SERVER_HOSTNAME:-dcm-sql}
+    restart: unless-stopped
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_PID: ${MSSQL_PID:?Set MSSQL_PID to a licensed SQL Server edition}
+      MSSQL_SA_PASSWORD: ${MSSQL_SA_PASSWORD:?Set the SQL Server administrator password}
+    volumes:
+      - sql_data:/var/opt/mssql
+      - ${SQL_SERVER_CONFIG_PATH:?Set the SQL Server mssql.conf path}:/var/opt/mssql/mssql.conf:ro
+      - ${SQL_SERVER_CERT_PATH:?Set the SQL Server certificate path}:/var/opt/mssql/secrets/mssql.pem:ro
+      - ${SQL_SERVER_KEY_PATH:?Set the SQL Server private key path}:/var/opt/mssql/secrets/mssql.key:ro
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa
+          -P "$${MSSQL_SA_PASSWORD}" -C
+          -Q "SELECT 1" -b -o /dev/null
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    networks:
+      - backend
+
+  database-tool:
+    profiles:
+      - tools
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: database-tool
+      pull: true
+    image: dive-center-manager-database-tool:local
+    depends_on:
+      sql:
+        condition: service_healthy
+    command:
+      - install
+      - --connection-file
+      - /run/secrets/database_admin_connection
+      - --database
+      - ${DATABASE_NAME:-DiveCenterDb}
+      - --scripts
+      - /database
+      - --verify-script
+      - /database/VerifyDatabase.sql
+    secrets:
+      - database_admin_connection
+    volumes:
+      - ${SQL_CA_BUNDLE_PATH:?Set a CA bundle containing the SQL Server CA}:/etc/ssl/certs/ca-certificates.crt:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    networks:
+      - backend
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      pull: true
+    image: dive-center-manager:local
+    restart: unless-stopped
+    depends_on:
+      sql:
+        condition: service_healthy
+    environment:
+      ASPNETCORE_ENVIRONMENT: Production
+      ASPNETCORE_URLS: http://+:8080
+      AllowedHosts: ${ALLOWED_HOSTS:?Set the public application host names}
+      DataProtection__KeysPath: /var/lib/divecenter/keys
+      DataProtection__CertificatePath: /run/secrets/data_protection_pfx
+      DataProtection__CertificatePasswordFile: /run/secrets/data_protection_password
+      ConnectionStrings__DefaultConnectionFile: /run/secrets/app_connection_string
+      ReverseProxy__KnownNetworks__0: 172.30.0.0/24
+    secrets:
+      - source: app_connection_string
+        target: app_connection_string
+      - source: data_protection_password
+        target: data_protection_password
+      - source: data_protection_pfx
+        target: data_protection_pfx
+    volumes:
+      - data_protection_keys:/var/lib/divecenter/keys
+      - ${SQL_CA_BUNDLE_PATH:?Set a CA bundle containing the SQL Server CA}:/etc/ssl/certs/ca-certificates.crt:ro
+    ports:
+      - 127.0.0.1:${APP_HTTP_PORT:-8080}:8080
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    networks:
+      - backend
+
+networks:
+  backend:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+
+volumes:
+  sql_data:
+  data_protection_keys:
+
+secrets:
+  database_admin_connection:
+    file: ${DATABASE_ADMIN_CONNECTION_FILE:?Set the database administrator connection string file}
+  app_connection_string:
+    file: ${APP_CONNECTION_STRING_FILE:?Set the application connection string file}
+  data_protection_password:
+    file: ${DATA_PROTECTION_PASSWORD_FILE:?Set the PFX password file}
+  data_protection_pfx:
+    file: ${DATA_PROTECTION_PFX_PATH:?Set the production Data Protection PFX path}

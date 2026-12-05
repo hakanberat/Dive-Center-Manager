@@ -1,0 +1,156 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-test:
+    name: Build, test, publish, and containerize
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    services:
+      sql:
+        image: mcr.microsoft.com/mssql/server:2025-latest
+        env:
+          ACCEPT_EULA: Y
+          MSSQL_PID: Developer
+          MSSQL_SA_PASSWORD: Dcm_CI_Only_2026!Sql
+        ports:
+          - 1433:1433
+        options: >-
+          --health-cmd "/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P 'Dcm_CI_Only_2026!Sql' -C -Q 'SELECT 1' -b -o /dev/null"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 12
+          --health-start-period 30s
+
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      DOTNET_NOLOGO: "1"
+      DCM_TEST_SQL_ISOLATED: "true"
+      DCM_TEST_SQL_MASTER_CONNECTION: >-
+        Server=127.0.0.1,1433;Database=master;User ID=sa;Password=Dcm_CI_Only_2026!Sql;Encrypt=True;TrustServerCertificate=True;Connect Timeout=30;Application Name=DiveCenterManager.CI
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up .NET SDK
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+          cache: true
+          cache-dependency-path: "**/packages.lock.json"
+
+      - name: Restore locked dependencies
+        run: dotnet restore Tests/DiveCenterManager.Tests.csproj --locked-mode
+
+      - name: Audit NuGet dependencies
+        run: |
+          dotnet list DiveCenterManager.csproj package --vulnerable --include-transitive --no-restore
+          dotnet list Database/Tools/DiveCenterManager.DatabaseTools.csproj package --vulnerable --include-transitive --no-restore
+          dotnet list Tests/DiveCenterManager.Tests.csproj package --vulnerable --include-transitive --no-restore
+
+      - name: Build Release
+        run: dotnet build Tests/DiveCenterManager.Tests.csproj --configuration Release --no-restore
+
+      - name: Run unit and isolated SQL Server integration tests
+        run: |
+          run_dir="TestResults/Runs/ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          mkdir -p "$run_dir"
+          dotnet test Tests/DiveCenterManager.Tests.csproj \
+            --configuration Release \
+            --no-build \
+            --results-directory "$run_dir" \
+            --logger "trx;LogFileName=tests.trx" \
+            --collect "XPlat Code Coverage"
+
+      - name: Publish Release
+        run: >-
+          dotnet publish DiveCenterManager.csproj
+          --configuration Release
+          --no-restore
+          --output artifacts/publish
+
+      - name: Build Docker image
+        run: >-
+          docker build
+          --pull
+          --file Dockerfile
+          --tag dive-center-manager:ci
+          .
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: test-results-${{ github.run_id }}-${{ github.run_attempt }}
+          path: TestResults/Runs/ci-*
+          if-no-files-found: warn
+          retention-days: 14
+
+
+  publish-image:
+    name: Publish and attest container image
+    needs: build-test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    permissions:
+      contents: read
+      packages: write
+      attestations: write
+      id-token: write
+
+    env:
+      IMAGE_NAME: ghcr.io/hakanberat/dive-center-manager
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Login to GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+      - name: Build and publish image
+        id: publish
+        run: |
+          docker buildx build \
+            --platform linux/amd64 \
+            --target final \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --tag "$IMAGE_NAME:sha-$GITHUB_SHA" \
+            --metadata-file /tmp/image-metadata.json \
+            --push .
+
+          DIGEST=$(jq -er '."containerimage.digest"' /tmp/image-metadata.json)
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+
+      - name: Attest image provenance
+        uses: actions/attest@v4
+        with:
+          subject-name: ${{ env.IMAGE_NAME }}
+          subject-digest: ${{ steps.publish.outputs.digest }}
+          push-to-registry: true
